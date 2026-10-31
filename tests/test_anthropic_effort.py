@@ -1,7 +1,7 @@
 """Tests for Anthropic effort-parameter gating (#831).
 
-Haiku (any version) and Sonnet 4.5 reject the ``effort`` parameter with a
-400. Only Opus 4.5+ and Sonnet 4.6+ accept it. The gate uses a per-family
+Haiku 4.5 and Sonnet 4.5 reject the ``effort`` parameter with a 400. Opus
+4.5+, Sonnet 4.6+ and Haiku 5.5+ accept it. The gate uses a per-family
 minimum version so future ``claude-{opus,sonnet}-X-Y`` releases inherit
 support automatically.
 """
@@ -102,3 +102,12 @@ class TestEffortGate:
         assert captured["kwargs"]["max_tokens"] == 1024
         assert captured["kwargs"]["timeout"] == 30
         assert "effort" not in captured["kwargs"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-haiku-6"])
+def test_haiku_5_5_and_later_receive_effort(monkeypatch, model):
+    """Haiku 5.5 takes effort (default ``medium``); dropping it was silent."""
+    captured = _capture_kwargs(monkeypatch)
+    mod.AnthropicClient(model=model, effort="low", api_key="x").get_llm()
+    assert captured["kwargs"]["effort"] == "low"

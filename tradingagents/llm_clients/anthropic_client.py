@@ -12,30 +12,43 @@ _PASSTHROUGH_KWARGS = (
 )
 
 # Anthropic's extended-thinking ``effort`` parameter is accepted by Opus 4.5+,
-# Sonnet 4.6+, and the Claude 5 family (Sonnet 5, Opus 5.5, Fable 5). Sonnet 4.5 and any
-# Haiku version 400 with ``"This model does not support the effort parameter"``
-# (#831). Versions may be dotted (``opus-4-8``) or single-number (``sonnet-5``,
+# Sonnet 4.6+, Haiku 5.5+, and the Claude 5 family (Sonnet 5, Opus 5.5, Fable 5).
+# Sonnet 4.5 and Haiku 4.5 400 with ``"This model does not support the effort
+# parameter"`` (#831). Haiku 5.5 takes effort and defaults it to ``medium``. Versions may be dotted (``opus-4-8``) or single-number (``sonnet-5``,
 # ``fable-5``); the per-family minimum below is forward-compatible.
 _EFFORT_EXACT = {
     "claude-mythos-preview",  # non-standard preview name; effort-capable
     "claude-mythos-5",        # Fable 5 twin (Project Glasswing); effort-capable
 }
-_EFFORT_MODEL = re.compile(r"^claude-(opus|sonnet|fable)-(\d+)(?:-(\d+))?$")
-_EFFORT_MIN_VERSION = {"opus": (4, 5), "sonnet": (4, 6), "fable": (5, 0)}
+_EFFORT_MODEL = re.compile(r"^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?$")
+_EFFORT_MIN_VERSION = {"opus": (4, 5), "sonnet": (4, 6), "haiku": (5, 5), "fable": (5, 0)}
 
 
-# Anthropic reasoning models (Fable/Mythos family) run with thinking always
-# on and reject forced ``tool_choice`` — which is how langchain-anthropic's
-# default ``with_structured_output(method="function_calling")`` binds. They
-# must use the native structured-outputs API (``method="json_schema"``);
-# with the default method every structured call 400s and the Trader /
-# Research Manager / Portfolio Manager silently degrade to free text.
+# Models that reject forced ``tool_choice`` (``any`` / ``tool``), which is how
+# langchain-anthropic's default ``with_structured_output(method="function_calling")``
+# binds: the Fable/Mythos family (thinking always on) and Opus/Sonnet 5.5+.
+# Bind them with the native structured-outputs API (``method="json_schema"``).
+#
+# langchain-anthropic >= 1.7.6 no longer 400s on opus-5-5 / sonnet-5-5; it
+# quietly rebinds with ``tool_choice="auto"``. That lets the model answer in
+# prose, and ``invoke_structured`` then pays for a free-text retry, so the
+# Trader / Research Manager / Portfolio Manager can still degrade. json_schema
+# is constrained decoding, which cannot. Haiku 5.5 accepts forced tool_choice
+# (the reply skips thinking), so it keeps the default.
 _ALWAYS_ON_THINKING = re.compile(r"^claude-(fable|mythos)-")
+_NO_FORCED_TOOL_MIN_VERSION = {"opus": (5, 5), "sonnet": (5, 5)}
 
 
 def requires_json_schema_structured_output(model: str) -> bool:
     """Whether structured output must use ``method="json_schema"`` for this model."""
-    return bool(_ALWAYS_ON_THINKING.match(model.lower()))
+    model_lc = model.lower()
+    if _ALWAYS_ON_THINKING.match(model_lc):
+        return True
+    match = _EFFORT_MODEL.match(model_lc)
+    if not match or match.group(1) not in _NO_FORCED_TOOL_MIN_VERSION:
+        return False
+    version = (int(match.group(2)), int(match.group(3)) if match.group(3) else 0)
+    return version >= _NO_FORCED_TOOL_MIN_VERSION[match.group(1)]
 
 
 def _supports_effort(model: str) -> bool:
