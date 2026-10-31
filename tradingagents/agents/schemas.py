@@ -21,7 +21,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # LLMs sometimes write a placeholder string ("None", "N/A", ...) into an optional
 # numeric field instead of omitting it. Coerce those to None so the structured
@@ -218,6 +218,22 @@ def render_trader_proposal(proposal: TraderProposal) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _require_price_target_key(schema: dict) -> None:
+    """List ``price_target`` as required in the schema the model is given.
+
+    The key becomes mandatory but its value stays nullable, so the model must
+    decide on a target rather than skip the field. In Python the field keeps
+    its ``None`` default, so code that builds a decision without one still
+    works. Without this the field was optional twice over: absent from
+    ``required``, and langchain appends ``{default: None}`` to its description.
+    The Claude 5.5 models took that as permission and omitted it in 5 of 6
+    paired runs (2026-10-31).
+    """
+    required = schema.setdefault("required", [])
+    if "price_target" not in required:
+        required.append("price_target")
+
+
 class PortfolioDecision(BaseModel):
     """Structured output produced by the Portfolio Manager.
 
@@ -226,6 +242,8 @@ class PortfolioDecision(BaseModel):
     output instructions, so the prompt body only needs to convey context and
     the rating-scale guidance.
     """
+
+    model_config = ConfigDict(json_schema_extra=_require_price_target_key)
 
     rating: PortfolioRating = Field(
         description=(
@@ -250,9 +268,20 @@ class PortfolioDecision(BaseModel):
             "incorporate them; otherwise rely solely on the current analysis."
         ),
     )
+    # The default stays None so callers that build a decision without one keep
+    # working; the description is what asks for it. "Optional target price"
+    # was enough for Sonnet 5 (10 of 10 runs) and GLM-5.3 (60 of 62), but the
+    # Claude 5.5 models read "optional" literally and left it null in 5 of 6
+    # paired runs (2026-10-31). The alert digest and agent-level ingest both
+    # read this field.
     price_target: float | None = Field(
         default=None,
-        description="Optional target price in the instrument's quote currency.",
+        description=(
+            "Your price target in the instrument's quote currency: the level you "
+            "expect over the time horizon if the thesis plays out. Give one for "
+            "every rating, Hold included. A Hold still has a level it is held "
+            "toward. Use null only when the evidence supports no price level at all."
+        ),
     )
     time_horizon: str | None = Field(
         default=None,

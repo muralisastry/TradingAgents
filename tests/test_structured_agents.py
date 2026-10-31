@@ -545,3 +545,26 @@ def test_the_trader_names_the_levels_it_did_not_give():
     for field in ("Entry Price", "Stop Loss", "Position Sizing"):
         assert field in rendered
     assert rendered.lower().count("not provided") == 3
+
+
+def test_pm_price_target_description_asks_for_a_target_on_every_rating():
+    """The Claude 5.5 models read "Optional target price" literally and left the
+    field null in 5 of 6 paired runs (2026-10-31). The description is the only
+    instruction the model gets for this field, so it must ask for a target,
+    Hold included.
+    """
+    desc = PortfolioDecision.model_fields["price_target"].description
+    assert not desc.lower().startswith("optional")
+    assert "Hold" in desc
+    assert PortfolioDecision.model_fields["price_target"].default is None
+
+
+def test_pm_price_target_key_is_required_in_the_schema_but_nullable():
+    """The model must emit the key (it may be null); Python callers may omit it."""
+    schema = PortfolioDecision.model_json_schema()
+    assert "price_target" in schema["required"]
+    types = {t.get("type") for t in schema["properties"]["price_target"]["anyOf"]}
+    assert types == {"number", "null"}
+    d = PortfolioDecision(rating=PortfolioRating.HOLD, executive_summary="s",
+                          investment_thesis="t")
+    assert d.price_target is None

@@ -23,8 +23,8 @@ def test_no_env_uses_built_in_defaults(monkeypatch):
     # Fork override — see default_config.py: assert what this fork ships,
     # not upstream's OpenAI defaults.
     assert config["llm_provider"] == "anthropic"
-    assert config["deep_think_llm"] == "claude-sonnet-5"
-    assert config["quick_think_llm"] == "claude-haiku-4-5"
+    assert config["deep_think_llm"] == "claude-sonnet-5-5"
+    assert config["quick_think_llm"] == "claude-haiku-5-5"
     assert config["backend_url"] is None
     assert config["max_debate_rounds"] == 1
     assert config["checkpoint_enabled"] is False
