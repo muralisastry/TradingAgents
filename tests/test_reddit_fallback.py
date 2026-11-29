@@ -52,6 +52,15 @@ def _raise(exc):
     return _resp(_r)
 
 
+@pytest.fixture(autouse=True)
+def _no_reddit_credentials(monkeypatch):
+    """These tests exercise the anonymous RSS path; credentials in the machine's
+    environment would route them to the OAuth path instead."""
+    for name in ("REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET", "REDDIT_USER_AGENT"):
+        monkeypatch.delenv(name, raising=False)
+    reddit._token_cache.clear()
+
+
 @pytest.mark.unit
 class TestIsoToTimestamp:
     def test_parses_offset_and_z(self):

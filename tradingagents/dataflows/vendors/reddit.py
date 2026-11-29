@@ -1,26 +1,39 @@
 """Reddit search fetcher for ticker-specific discussion posts.
 
-Reads Reddit's public Atom/RSS search feed, searching all subreddits in one
-combined request. The JSON search endpoint is WAF-blocked (``HTTP 403``) for
-anonymous clients (#862), so RSS is the only path; it carries no score or comment
-counts. On a 429 we back off once, honouring ``Retry-After``.
+Two paths, both searching all subreddits in one combined request:
+
+* **OAuth** (used when ``REDDIT_CLIENT_ID`` and ``REDDIT_CLIENT_SECRET`` are
+  set): an application-only token from a Reddit "script" app, then the JSON
+  search on ``oauth.reddit.com``. Posts carry their score and comment count.
+* **Anonymous RSS** (no credentials): the public Atom search feed, which
+  carries no score or comment counts. Since 2026-11-10 Reddit answers every
+  anonymous feed with 404 and redirects old.reddit to a login, and the
+  anonymous JSON search is WAF-blocked (``HTTP 403``, #862), so without
+  credentials Reddit is in practice unavailable. The path is kept for the day
+  Reddit reopens it.
+
+On a 429 either path backs off once, honouring ``Retry-After``.
 
 A fetch that fails is reported as ``<unavailable>``, never as "no posts found":
 the two are different claims, and passing a rate-limited fetch off as silence
 hands the sentiment analyst a signal that was never observed (#1295).
 
-No API key required. Returns formatted plaintext blocks ready for prompt
+Credentials are optional. Returns formatted plaintext blocks ready for prompt
 injection and degrades gracefully — returns a placeholder string rather than
 raising, so callers never special-case missing data.
 """
 
 from __future__ import annotations
 
+import base64
 import html
 import http.client
+import json
 import logging
+import os
 import random
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable
@@ -245,6 +258,158 @@ def _fetch_subreddit_rss(
     return posts
 
 
+
+# ---------------------------------------------------------------------------
+# OAuth path
+# ---------------------------------------------------------------------------
+
+_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+_OAUTH_SEARCH = "https://oauth.reddit.com/r/{sub}/search?{qs}"
+# Reddit asks API clients for a unique UA naming the platform, app and version;
+# REDDIT_USER_AGENT overrides it (e.g. to add "(by /u/<name>)").
+_OAUTH_UA = "python:tradingagents:0.7.1 (QuantAI fork)"
+_TOKEN_REFRESH_MARGIN = 60.0  # seconds before expiry a token is renewed
+
+_token_lock = threading.Lock()
+_token_cache: dict = {}  # client_id -> (access_token, expires_at epoch)
+
+
+def _oauth_credentials() -> tuple[str, str] | None:
+    """``(client_id, client_secret)`` from the environment, or None if either is unset."""
+    client_id = (os.getenv("REDDIT_CLIENT_ID") or "").strip()
+    secret = (os.getenv("REDDIT_CLIENT_SECRET") or "").strip()
+    return (client_id, secret) if client_id and secret else None
+
+
+def _oauth_user_agent() -> str:
+    return (os.getenv("REDDIT_USER_AGENT") or "").strip() or _OAUTH_UA
+
+
+def _access_token(credentials: tuple[str, str], timeout: float) -> str | None:
+    """An application-only bearer token, cached until shortly before it expires.
+
+    Returns None when Reddit refuses the credentials or cannot be reached. The
+    secret travels only in the Basic auth header, never in a URL, so it cannot
+    surface in an exception's text.
+    """
+    client_id, secret = credentials
+    now = time.time()
+    with _token_lock:
+        cached = _token_cache.get(client_id)
+        if cached and cached[1] - _TOKEN_REFRESH_MARGIN > now:
+            return cached[0]
+        basic = base64.b64encode(f"{client_id}:{secret}".encode()).decode()
+        req = Request(
+            _TOKEN_URL,
+            data=urlencode({"grant_type": "client_credentials"}).encode(),
+            headers={"Authorization": f"Basic {basic}", "User-Agent": _oauth_user_agent()},
+            method="POST",
+        )
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(_read_capped(resp))
+        except HTTPError as exc:
+            logger.warning("Reddit OAuth token request refused: HTTP %s", exc.code)
+            return None
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            logger.warning("Reddit OAuth token request failed: %s", type(exc).__name__)
+            return None
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        if not token:
+            logger.warning("Reddit OAuth token response carried no access_token")
+            return None
+        expires_in = float(payload.get("expires_in") or 3600)
+        _token_cache[client_id] = (token, now + expires_in)
+        return token
+
+
+def _forget_token(client_id: str) -> None:
+    with _token_lock:
+        _token_cache.pop(client_id, None)
+
+
+def _fetch_subreddit_oauth(
+    ticker: str,
+    sub: str,
+    limit: int,
+    timeout: float,
+    credentials: tuple[str, str],
+    _retry: bool = True,
+) -> list[dict] | None:
+    """Search ``sub`` (one subreddit or several joined with ``+``) through the API.
+
+    Same contract as ``_fetch_subreddit_rss``: ``[]`` when the search ran and
+    matched nothing, ``None`` when the fetch failed. A 401 renews the token and
+    retries once (a token can be revoked before its stated expiry); a 429 backs
+    off once.
+    """
+    token = _access_token(credentials, timeout)
+    if token is None:
+        return None
+    url = _OAUTH_SEARCH.format(sub=sub, qs=_search_qs(ticker, limit) + "&raw_json=1")
+    req = Request(url, headers={
+        "Authorization": f"Bearer {token}", "User-Agent": _oauth_user_agent(),
+    })
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            listing = json.loads(_read_capped(resp))
+    except HTTPError as exc:
+        if exc.code == 401 and _retry:
+            _forget_token(credentials[0])
+            return _fetch_subreddit_oauth(ticker, sub, limit, timeout, credentials, _retry=False)
+        if exc.code == 429 and _retry:
+            retry_after = _retry_after_seconds(exc)
+            wait = retry_after if retry_after is not None else _jitter(_RETRY_FALLBACK_SECONDS)
+            logger.warning(
+                "Reddit API 429 for r/%s · %s — backing off %.1fs then retrying once",
+                sub, ticker, wait,
+            )
+            time.sleep(wait)
+            return _fetch_subreddit_oauth(ticker, sub, limit, timeout, credentials, _retry=False)
+        logger.warning("Reddit API search failed for r/%s · %s: HTTP %s", sub, ticker, exc.code)
+        return None
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        logger.warning("Reddit API search failed for r/%s · %s: %s", sub, ticker, exc)
+        return None
+
+    try:
+        children = listing["data"]["children"]
+    except (KeyError, TypeError):
+        logger.warning("Reddit API search for r/%s · %s returned no listing", sub, ticker)
+        return None
+
+    posts = []
+    for child in children[:limit]:
+        data = child.get("data") if isinstance(child, dict) else None
+        if not isinstance(data, dict):
+            continue
+        created = data.get("created_utc")
+        posts.append({
+            "title": data.get("title") or "",
+            "created_utc": float(created) if isinstance(created, (int, float)) else None,
+            "selftext": " ".join((data.get("selftext") or "").split()),
+            "subreddit": data.get("subreddit") or (sub if "+" not in sub else ""),
+            "score": data.get("score") if isinstance(data.get("score"), int) else None,
+            "num_comments": (
+                data.get("num_comments") if isinstance(data.get("num_comments"), int) else None
+            ),
+            "source": "api",
+        })
+    return posts
+
+
+def _engagement(post: dict) -> str:
+    """`` (↑score, N comments)`` when the source reported them; RSS never does,
+    and an absent count is left out rather than shown as zero."""
+    score, comments = post.get("score"), post.get("num_comments")
+    parts = []
+    if isinstance(score, int):
+        parts.append(f"↑{score}")
+    if isinstance(comments, int):
+        parts.append(f"{comments} comments")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
 def fetch_reddit_posts(
     ticker: str,
     subreddits: Iterable[str] | None = None,
@@ -277,7 +442,13 @@ def fetch_reddit_posts(
     # ("BTC") so the query actually matches discussion instead of near-nothing.
     ticker = crypto_base(ticker) or ticker
     label = ", ".join(f"r/{s}" for s in subreddits)
-    fetched = _fetch_subreddit_rss(ticker, "+".join(subreddits), _FEED_PAGE, timeout)
+    credentials = _oauth_credentials()
+    if credentials:
+        fetched = _fetch_subreddit_oauth(
+            ticker, "+".join(subreddits), _FEED_PAGE, timeout, credentials
+        )
+    else:
+        fetched = _fetch_subreddit_rss(ticker, "+".join(subreddits), _FEED_PAGE, timeout)
     if fetched is None:
         return f"<Reddit unavailable: fetch failed ({label}); this is not an absence of discussion>"
 
@@ -330,7 +501,7 @@ def fetch_reddit_posts(
             if len(selftext) > 240:
                 selftext = selftext[:240] + "…"
             lines.append(
-                f"  [{created_str}] {title}"
+                f"  [{created_str}] {title}{_engagement(p)}"
                 + (f"\n    body excerpt: {selftext}" if selftext else "")
             )
         blocks.append("\n".join(lines))
