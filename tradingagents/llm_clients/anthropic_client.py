@@ -15,12 +15,13 @@ _PASSTHROUGH_KWARGS = (
 # Sonnet 4.6+, Haiku 5.5+, and the Claude 5 family (Sonnet 5, Opus 5.5, Fable 5).
 # Sonnet 4.5 and Haiku 4.5 400 with ``"This model does not support the effort
 # parameter"`` (#831). Haiku 5.5 takes effort and defaults it to ``medium``. Versions may be dotted (``opus-4-8``) or single-number (``sonnet-5``,
-# ``fable-5``); the per-family minimum below is forward-compatible.
+# ``fable-5``), and a snapshot carries its date (``sonnet-4-20250514``), which is
+# not a minor version; the per-family minimum below is forward-compatible.
 _EFFORT_EXACT = {
     "claude-mythos-preview",  # non-standard preview name; effort-capable
     "claude-mythos-5",        # Fable 5 twin (Project Glasswing); effort-capable
 }
-_EFFORT_MODEL = re.compile(r"^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?$")
+_EFFORT_MODEL = re.compile(r"^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$")
 _EFFORT_MIN_VERSION = {"opus": (4, 5), "sonnet": (4, 6), "haiku": (5, 5), "fable": (5, 0)}
 
 
